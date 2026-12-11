@@ -357,15 +357,28 @@ func inferCompanyName(firstSubject, latestSubject, displayName, email string, id
 
 func cleanCompanyCandidate(s string) string {
 	s = strings.TrimSpace(s)
+	// Strip longer possessive suffixes ("'s Talent Team") BEFORE bare suffixes (" Talent Team")
+	// so "Contoso's Talent Team" becomes "Contoso" rather than "Contoso's".
 	for _, suffix := range []string{
+		"'s Talent Team", "’s Talent Team",
+		"'s Hiring Team", "’s Hiring Team",
+		"'s Recruiting Team", "’s Recruiting Team",
+		"'s Recruiting", "’s Recruiting",
+		"'s Team", "’s Team",
 		" - Careers", " Careers", " Hiring Team", " Talent Team",
-		" Recruiting Team", "'s Talent Team", " Recruiting",
+		" Recruiting Team", " Recruiting",
 	} {
 		if len(s) > len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix) {
 			s = strings.TrimSpace(s[:len(s)-len(suffix)])
 		}
 	}
-	return strings.Trim(s, " \t.,!|🚀🥔💌")
+	s = strings.Trim(s, " \t.,!|🚀🥔💌")
+	for _, poss := range []string{"'s", "’s"} {
+		if len(s) > len(poss)+1 && strings.HasSuffix(strings.ToLower(s), poss) {
+			s = strings.TrimSpace(s[:len(s)-len(poss)])
+		}
+	}
+	return s
 }
 
 func isATSBrandName(name string) bool {
@@ -383,4 +396,104 @@ func isGenericSenderWord(name string) bool {
 		return true
 	}
 	return false
+}
+
+var viaSuffixRe = regexp.MustCompile(`(?i)\s*\(via [^)]+\)\s*$`)
+
+// NormalizeCompanyKey reduces a company display name to a canonical lowercase lookup key
+// by removing agency "(via ...)" annotations, recruiting suffixes ("Hiring Team"),
+// domain TLD suffixes (".com"), and legal entity suffixes ("GmbH", "Inc", "LLC", "B.V.").
+// Preserves bare dotted brand names such as "saas.group" when stripping would leave one word empty.
+func NormalizeCompanyKey(name string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return ""
+	}
+	s = viaSuffixRe.ReplaceAllString(s, "")
+	s = cleanCompanyCandidate(s)
+	s = strings.ToLower(strings.TrimSpace(s))
+
+	// Strip common web TLD suffixes attached to legal names (e.g. "contoso.com b.v." -> "contoso b.v.").
+	s = strings.ReplaceAll(s, ".com ", " ")
+	if len(s) > 6 && strings.HasSuffix(s, ".com") {
+		s = strings.TrimSuffix(s, ".com")
+	}
+
+	legalSuffixes := map[string]bool{
+		"gmbh": true, "inc": true, "inc.": true, "llc": true, "ltd": true, "ltd.": true,
+		"limited": true, "corp": true, "corp.": true, "corporation": true,
+		"bv": true, "b.v.": true, "b.v": true, "ag": true, "sa": true, "s.a.": true, "plc": true,
+	}
+
+	tokens := strings.Fields(s)
+	for len(tokens) > 1 {
+		last := strings.Trim(tokens[len(tokens)-1], ".,")
+		if legalSuffixes[last] || last == "b.v" {
+			tokens = tokens[:len(tokens)-1]
+			continue
+		}
+		break
+	}
+	return strings.Trim(strings.Join(tokens, " "), " \t.,-|")
+}
+
+// MergeStatus selects the more advanced lifecycle status when merging a newer email
+// thread into an existing application record. Pre-submission states ("Draft / Sign-in Link")
+// advance to "Applied", and terminal outcomes ("Offer", "Rejected", "Withdrawn") always win.
+func MergeStatus(oldStatus, newStatus string) string {
+	oldTrim := strings.TrimSpace(oldStatus)
+	newTrim := strings.TrimSpace(newStatus)
+	if newTrim == "" {
+		return oldTrim
+	}
+	if oldTrim == "" {
+		return newTrim
+	}
+	if statusRank(newTrim) >= statusRank(oldTrim) {
+		if statusRank(newTrim) == statusRank(oldTrim) && newTrim == "Applied" {
+			return oldTrim
+		}
+		return newTrim
+	}
+	return oldTrim
+}
+
+func statusRank(status string) int {
+	s := strings.ToLower(strings.TrimSpace(status))
+	switch {
+	case s == "":
+		return 0
+	case strings.Contains(s, "draft") || strings.Contains(s, "sign-in") || strings.Contains(s, "incomplete"):
+		return 1
+	case s == "applied" || s == "recruiter outreach":
+		return 2
+	case strings.Contains(s, "replied") || strings.Contains(s, "rtr"):
+		return 3
+	case strings.Contains(s, "assessment") || strings.Contains(s, "challenge"):
+		return 4
+	case strings.Contains(s, "interview") && !strings.Contains(s, "reject"):
+		return 5
+	case strings.Contains(s, "offer") || strings.Contains(s, "accept") || strings.Contains(s, "reject") || strings.Contains(s, "withdraw"):
+		return 6
+	default:
+		return 2
+	}
+}
+
+var incompleteAnnotationRe = regexp.MustCompile(`(?i)\s*\(incomplete[^)]*\)`)
+
+// CleanMergedRole resolves the best role title when merging two records, removing
+// "(incomplete ...)" draft annotations once the application reaches Applied or beyond.
+func CleanMergedRole(oldRole, newRole, mergedStatus string) string {
+	r := strings.TrimSpace(oldRole)
+	nr := strings.TrimSpace(newRole)
+	if r == "" {
+		r = nr
+	} else if nr != "" && strings.Contains(strings.ToLower(r), "incomplete") && !strings.Contains(strings.ToLower(nr), "incomplete") {
+		r = nr
+	}
+	if statusRank(mergedStatus) >= 2 {
+		r = strings.TrimSpace(incompleteAnnotationRe.ReplaceAllString(r, ""))
+	}
+	return r
 }

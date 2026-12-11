@@ -95,9 +95,10 @@ func ConfigFromEnv() (Config, bool) {
 	}
 	if cfg.Provider == "" {
 		switch {
-		case strings.Contains(cfg.BaseURL, "anthropic.com"):
+		case strings.Contains(cfg.BaseURL, "anthropic.com") || strings.HasPrefix(cfg.APIKey, "sk-ant-"):
 			cfg.Provider = "anthropic"
-		case strings.Contains(cfg.BaseURL, "generativelanguage.googleapis.com") && !strings.Contains(cfg.BaseURL, "/openai"):
+		case (strings.Contains(cfg.BaseURL, "googleapis.com") && !strings.Contains(cfg.BaseURL, "/openai")) ||
+			strings.HasPrefix(cfg.APIKey, "AIza") || strings.HasPrefix(cfg.APIKey, "AQ."):
 			cfg.Provider = "gemini"
 		default:
 			cfg.Provider = "openai"
@@ -114,7 +115,7 @@ func NewReconciler(cfg Config) (Reconciler, error) {
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 60 * time.Second}
+		httpClient = &http.Client{Timeout: 90 * time.Second}
 	}
 
 	switch provider {
@@ -158,10 +159,17 @@ func NewReconciler(cfg Config) (Reconciler, error) {
 			callFn:          callAnthropic,
 		}, nil
 
-	case "gemini", "google":
+	case "gemini", "google", "vertex":
 		base := strings.TrimRight(cfg.BaseURL, "/")
 		if base == "" {
-			base = "https://generativelanguage.googleapis.com/v1beta"
+			// Google Cloud Vertex AI Express Mode keys start with "AQ." and must target
+			// aiplatform.googleapis.com, whereas Google AI Studio keys ("AIza...") target
+			// generativelanguage.googleapis.com.
+			if provider == "vertex" || strings.HasPrefix(cfg.APIKey, "AQ.") {
+				base = "https://aiplatform.googleapis.com/v1/publishers/google"
+			} else {
+				base = "https://generativelanguage.googleapis.com/v1beta"
+			}
 		}
 		model := cfg.Model
 		if model == "" {
@@ -242,7 +250,7 @@ func buildPrompts(candidateName string, candidateEmails []string, existing []Exi
 Rules:
 1. NEVER output the candidate's own name or email domain as the company. If an email was sent BY the candidate, inspect the "to" address, subject, and snippet to identify the target company.
 2. NEVER output an ATS platform (Ashby, Greenhouse, LinkedIn, Personio, Lever, Workable, Teamtailor, Wellfound, JOIN, Coderbyte) as the company when the actual hiring company is mentioned in the subject, snippet, or existing applications.
-3. Compare each candidate thread against existing_applications. If the thread is about the SAME company/application (e.g. a follow-up rejection, interview invite, coding assessment, or outbound email already tracked), set matched_application_id to that existing application's id. Otherwise set matched_application_id to 0.
+3. Compare each candidate thread against existing_applications. Match ignoring legal entity suffixes ("GmbH", "Inc.", "B.V.", "Labs", "Hiring Team"). In particular, if an existing application is in "Draft / Sign-in Link" or "Applied" status and a confirmation, follow-up, interview invite, coding assessment, or rejection arrives for that same company on a new thread, you MUST set matched_application_id to that existing application's id! Otherwise set matched_application_id to 0.
 4. Set current_status to one of: "Applied", "Applied / Replied", "Recruiter Outreach", "Interviewing", "Assessment", "Offer", "Rejected", "Withdrawn".
 5. Set language to a 2-letter ISO code such as "EN", "DE", "PT", or "ES".
 6. Return ONLY a valid JSON array of objects with keys: thread_key, matched_application_id, company, role, current_status, channel_or_ats, language, notes.`, who)
@@ -364,11 +372,32 @@ func callGeminiNative(ctx context.Context, r *httpReconciler, sysPrompt, userPro
 		"generationConfig": map[string]any{
 			"temperature":      0,
 			"responseMimeType": "application/json",
+			"responseSchema": map[string]any{
+				"type": "ARRAY",
+				"items": map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"thread_key":             map[string]any{"type": "STRING"},
+						"matched_application_id": map[string]any{"type": "INTEGER"},
+						"company":                map[string]any{"type": "STRING"},
+						"role":                   map[string]any{"type": "STRING"},
+						"current_status":         map[string]any{"type": "STRING"},
+						"channel_or_ats":         map[string]any{"type": "STRING"},
+						"language":               map[string]any{"type": "STRING"},
+						"notes":                  map[string]any{"type": "STRING"},
+					},
+					"required": []string{
+						"thread_key", "matched_application_id", "company",
+						"role", "current_status", "channel_or_ats", "language", "notes",
+					},
+				},
+			},
 		},
 	}
 	b, _ := json.Marshal(reqBody)
 
-	endpoint := fmt.Sprintf("%s/models/%s:generateContent", r.baseURL, r.model)
+	modelName := strings.TrimPrefix(r.model, "models/")
+	endpoint := fmt.Sprintf("%s/models/%s:generateContent", r.baseURL, modelName)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
 	if err != nil {
 		return "", err
@@ -423,11 +452,15 @@ func parseDecisionsJSON(raw string) ([]ThreadDecision, error) {
 		return arr, nil
 	}
 
-	var wrapped struct {
-		Decisions []ThreadDecision `json:"decisions"`
-	}
-	if err := json.Unmarshal([]byte(s), &wrapped); err == nil && wrapped.Decisions != nil {
-		return wrapped.Decisions, nil
+	// Handle any wrapper object (e.g. {"decisions": [...]}, {"results": [...]}, {"threads": [...]}).
+	var objMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(s), &objMap); err == nil {
+		for _, val := range objMap {
+			var inner []ThreadDecision
+			if err := json.Unmarshal(val, &inner); err == nil && inner != nil {
+				return inner, nil
+			}
+		}
 	}
 
 	return nil, fmt.Errorf("expected JSON array of decisions, got: %s", truncate(s, 200))

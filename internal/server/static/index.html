@@ -342,7 +342,11 @@
             const res = await fetch('/api/gmail/sync', { method: 'POST' });
             if (res.ok) {
               const data = await res.json();
-              alert(`Gmail sync complete: checked ${data.checked} threads, added ${data.added} new, updated ${data.updated || 0}, merged/deduped ${data.merged || 0}.`);
+              let msg = `Gmail sync complete: checked ${data.checked} threads, added ${data.added} new, updated ${data.updated || 0}, merged/deduped ${data.merged || 0}.`;
+              if (data.llm_error) {
+                msg += `\n\nAI warning (used deterministic fallback): ${data.llm_error}`;
+              }
+              alert(msg);
               await Promise.all([this.loadApplications(), this.loadStats()]);
             } else {
               alert('Gmail sync failed.');

@@ -184,15 +184,30 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	threadMap, _ := db.LoadThreadMap(s.db)
+	byID := make(map[int64]db.Application, len(existingApps))
 	byThreadKey := make(map[string]db.Application, len(existingApps))
 	byContactAndSubject := make(map[string]db.Application)
+	byCompanyKey := make(map[string][]int64)
+
 	for _, a := range existingApps {
+		byID[a.ID] = a
 		if k := gmailutil.CanonicalThreadKey(a.GmailLink); strings.HasPrefix(k, "thread-f:") {
 			byThreadKey[k] = a
 		}
 		if a.ContactOrSender != "" && a.LatestSubject != "" {
 			csKey := strings.ToLower(strings.TrimSpace(a.ContactOrSender)) + "|" + normalizeSubj(a.LatestSubject)
 			byContactAndSubject[csKey] = a
+		}
+		if ck := gmailutil.NormalizeCompanyKey(a.Company); ck != "" && ck != "unknown" {
+			byCompanyKey[ck] = append(byCompanyKey[ck], a.ID)
+		}
+	}
+	for tk, appID := range threadMap {
+		if app, exists := byID[appID]; exists {
+			if _, already := byThreadKey[tk]; !already {
+				byThreadKey[tk] = app
+			}
 		}
 	}
 
@@ -245,9 +260,10 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 		parsed := gmailutil.ParseThreadMetadata(msgs, identity)
 		canonLink := gmailutil.CanonicalGmailLink(tKey, parsed.EmailUsed)
 
-		// 1. Exact canonical thread-ID match (hex <-> thread-f:<decimal>).
+		// 1. Exact canonical thread-ID match (primary gmail_link or secondary thread in application_threads).
 		if ex, ok := byThreadKey[tKey]; ok {
-			if parsed.MessageCount > ex.MessageCount || ex.GmailLink != canonLink {
+			primaryKey := gmailutil.CanonicalThreadKey(ex.GmailLink)
+			if primaryKey == tKey && (parsed.MessageCount > ex.MessageCount || ex.GmailLink != canonLink) {
 				newDate := ex.LatestUpdateDate
 				if parsed.LatestUpdateDate > newDate {
 					newDate = parsed.LatestUpdateDate
@@ -261,6 +277,7 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 				)
 				updated++
 			}
+			_ = db.RecordApplicationThread(s.db, tKey, ex.ID, parsed.MessageCount)
 			continue
 		}
 
@@ -275,6 +292,7 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 					WHERE id = ?`,
 					maxInt(ex.MessageCount, parsed.MessageCount), parsed.LatestUpdateDate, canonLink, ex.ID,
 				)
+				_ = db.RecordApplicationThread(s.db, tKey, ex.ID, parsed.MessageCount)
 				byThreadKey[tKey] = ex
 				updated++
 				continue
@@ -310,11 +328,16 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var decisions map[string]llm.ThreadDecision
+	llmUsed := false
+	llmErrStr := ""
 	if len(pending) > 0 {
 		if llmCfg, ok := llm.ConfigFromEnv(); ok {
 			llmCfg.CandidateName = identity.Name
 			llmCfg.CandidateEmails = identity.Emails
-			if rec, err := llm.NewReconciler(llmCfg); err == nil {
+			rec, err := llm.NewReconciler(llmCfg)
+			if err != nil {
+				llmErrStr = err.Error()
+			} else {
 				summaries := make([]llm.ExistingAppSummary, 0, len(existingApps))
 				for _, a := range existingApps {
 					summaries = append(summaries, llm.ExistingAppSummary{
@@ -332,8 +355,10 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 					cands = append(cands, p.candidate)
 				}
 				if res, err := rec.ReconcileThreads(context.Background(), summaries, cands); err != nil {
+					llmErrStr = err.Error()
 					log.Printf("warning: LLM thread reconciliation failed (falling back to deterministic parser): %v", err)
 				} else {
+					llmUsed = true
 					decisions = res
 				}
 			}
@@ -341,11 +366,7 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	added := 0
-	mergedByLLM := 0
-	byID := make(map[int64]db.Application, len(existingApps))
-	for _, a := range existingApps {
-		byID[a.ID] = a
-	}
+	mergedCount := 0
 
 	for _, p := range pending {
 		company := p.parsed.Company
@@ -386,39 +407,88 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// Fallback deterministic company-key match when LLM wasn't invoked or left matched_application_id=0
+		// (e.g. matching "Northwind" confirmation thread to "Northwind GmbH" Draft/Rejected record).
+		if matchedID == 0 {
+			if ids := byCompanyKey[gmailutil.NormalizeCompanyKey(company)]; len(ids) == 1 {
+				candExisting := byID[ids[0]]
+				ra := strings.ToLower(gmailutil.CleanMergedRole(candExisting.Role, "", "Applied"))
+				rb := strings.ToLower(gmailutil.CleanMergedRole(role, "", "Applied"))
+				if ra == "" || rb == "" || ra == rb || strings.Contains(strings.ToLower(candExisting.CurrentStatus), "draft") {
+					matchedID = candExisting.ID
+				}
+			}
+		}
+
 		if matchedID > 0 {
 			if ex, exists := byID[matchedID]; exists {
+				newStatus := gmailutil.MergeStatus(ex.CurrentStatus, status)
+				newRole := gmailutil.CleanMergedRole(ex.Role, role, newStatus)
+				firstDate := ex.FirstContactDate
+				if p.parsed.FirstContactDate != "" && (firstDate == "" || p.parsed.FirstContactDate < firstDate) {
+					firstDate = p.parsed.FirstContactDate
+				}
+
 				newDate := ex.LatestUpdateDate
-				if p.parsed.LatestUpdateDate > newDate {
-					newDate = p.parsed.LatestUpdateDate
+				newSubj := ex.LatestSubject
+				newLink := ex.GmailLink
+				// Only advance subject/link when this thread is newer or advances lifecycle status.
+				if p.parsed.LatestUpdateDate > newDate || (p.parsed.LatestUpdateDate == newDate && newStatus != ex.CurrentStatus) {
+					if p.parsed.LatestUpdateDate != "" {
+						newDate = p.parsed.LatestUpdateDate
+					}
+					if p.parsed.LatestSubject != "" {
+						newSubj = p.parsed.LatestSubject
+					}
+					newLink = p.canonLink
 				}
-				newRole := ex.Role
-				if newRole == "" && role != "" {
-					newRole = role
-				}
-				newStatus := ex.CurrentStatus
-				if status != "" && status != "Applied" {
-					newStatus = status
-				}
+
 				newNotes := ex.Notes
-				if notes != "" && notes != "Synced from Gmail" && !strings.Contains(newNotes, notes) {
+				if strings.Contains(strings.ToLower(ex.CurrentStatus), "draft") && newStatus != ex.CurrentStatus {
+					if notes != "" && notes != "Synced from Gmail" {
+						newNotes = notes
+					} else {
+						newNotes = "Application confirmed"
+					}
+				} else if notes != "" && notes != "Synced from Gmail" && !strings.Contains(newNotes, notes) {
 					if newNotes == "" || newNotes == "Awaiting response" {
 						newNotes = notes
 					} else {
 						newNotes += "; " + notes
 					}
 				}
+
+				newThreads := ex.ThreadCount + 1
+				newMsgs := ex.MessageCount + p.parsed.MessageCount
+				if ex.ThreadCount >= 2 && p.parsed.LatestUpdateDate <= ex.LatestUpdateDate && newStatus == ex.CurrentStatus {
+					newThreads = ex.ThreadCount
+					newMsgs = maxInt(ex.MessageCount, p.parsed.MessageCount)
+				}
+
 				_, err := s.db.Exec(`
 					UPDATE applications SET
-						role = ?, current_status = ?, latest_update_date = ?,
-						thread_count = thread_count + 1, message_count = message_count + ?,
+						role = ?, current_status = ?, first_contact_date = ?, latest_update_date = ?,
+						thread_count = ?, message_count = ?,
 						latest_subject = ?, notes = ?, gmail_link = ?, updated_at = datetime('now')
 					WHERE id = ?`,
-					newRole, newStatus, newDate, p.parsed.MessageCount,
-					p.parsed.LatestSubject, newNotes, p.canonLink, ex.ID,
+					newRole, newStatus, firstDate, newDate,
+					newThreads, newMsgs,
+					newSubj, newNotes, newLink, ex.ID,
 				)
 				if err == nil {
-					mergedByLLM++
+					_ = db.RecordApplicationThread(s.db, p.threadKey, ex.ID, p.parsed.MessageCount)
+					ex.Role = newRole
+					ex.CurrentStatus = newStatus
+					ex.FirstContactDate = firstDate
+					ex.LatestUpdateDate = newDate
+					ex.ThreadCount = newThreads
+					ex.MessageCount = newMsgs
+					ex.LatestSubject = newSubj
+					ex.Notes = newNotes
+					ex.GmailLink = newLink
+					byID[ex.ID] = ex
+					byThreadKey[p.threadKey] = ex
+					mergedCount++
 					continue
 				}
 			}
@@ -442,8 +512,25 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			added++
 			newID, _ := res.LastInsertId()
-			newApp := db.Application{ID: newID, Company: company, Role: role, CurrentStatus: status}
+			_ = db.RecordApplicationThread(s.db, p.threadKey, newID, p.parsed.MessageCount)
+			newApp := db.Application{
+				ID:               newID,
+				Company:          company,
+				Role:             role,
+				CurrentStatus:    status,
+				FirstContactDate: p.parsed.FirstContactDate,
+				LatestUpdateDate: p.parsed.LatestUpdateDate,
+				ThreadCount:      1,
+				MessageCount:     p.parsed.MessageCount,
+				LatestSubject:    p.parsed.LatestSubject,
+				Notes:            notes,
+				GmailLink:        p.canonLink,
+			}
 			byID[newID] = newApp
+			byThreadKey[p.threadKey] = newApp
+			if ck := gmailutil.NormalizeCompanyKey(company); ck != "" && ck != "unknown" {
+				byCompanyKey[ck] = append(byCompanyKey[ck], newID)
+			}
 			existingApps = append(existingApps, newApp)
 		}
 	}
@@ -454,11 +541,13 @@ func (s *Server) handleGmailSync(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]int{
-		"checked": len(listResp.Threads),
-		"added":   added,
-		"updated": updated,
-		"merged":  mergedByLLM + cleaned,
+	writeJSON(w, http.StatusOK, map[string]any{
+		"checked":   len(listResp.Threads),
+		"added":     added,
+		"updated":   updated,
+		"merged":    mergedCount + cleaned,
+		"llm_used":  llmUsed,
+		"llm_error": llmErrStr,
 	})
 }
 

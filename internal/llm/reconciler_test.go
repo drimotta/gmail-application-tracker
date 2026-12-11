@@ -200,3 +200,56 @@ func assertReconcilerOutput(t *testing.T, rec Reconciler) {
 		t.Fatalf("unexpected decision for 999002: %+v", got["thread-f:999002"])
 	}
 }
+
+// TestVertexExpressGeminiReconciler verifies that Vertex AI Express Mode API keys
+// (prefixed with "AQ.") automatically route to aiplatform.googleapis.com/v1/publishers/google.
+func TestVertexExpressGeminiReconciler(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host != "aiplatform.googleapis.com" {
+				t.Errorf("expected host aiplatform.googleapis.com for AQ. key, got %s", r.URL.Host)
+			}
+			wantPath := "/v1/publishers/google/models/gemini-2.5-flash:generateContent"
+			if r.URL.Path != wantPath {
+				t.Errorf("expected path %s, got %s", wantPath, r.URL.Path)
+			}
+			if got := r.Header.Get("x-goog-api-key"); got != "AQ.test-vertex-express-key" {
+				t.Errorf("expected x-goog-api-key AQ.test-vertex-express-key, got %q", got)
+			}
+			raw, _ := json.Marshal(sampleDecisions())
+			return jsonHTTPResponse(map[string]any{
+				"candidates": []map[string]any{
+					{
+						"content": map[string]any{
+							"parts": []map[string]any{{"text": string(raw)}},
+						},
+					},
+				},
+			}), nil
+		}),
+	}
+
+	rec, err := NewReconciler(Config{
+		Provider:   "gemini",
+		APIKey:     "AQ.test-vertex-express-key",
+		Model:      "gemini-2.5-flash",
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("NewReconciler failed: %v", err)
+	}
+	assertReconcilerOutput(t, rec)
+}
+
+// TestParseDecisionsJSON_ArbitraryWrapperObject ensures that models returning an object
+// with a custom top-level key (e.g. {"results": [...]}) instead of a bare array still parse cleanly.
+func TestParseDecisionsJSON_ArbitraryWrapperObject(t *testing.T) {
+	raw := `{"results":[{"thread_key":"thread-f:1","matched_application_id":7,"company":"Northwind","current_status":"Applied"}]}`
+	got, err := parseDecisionsJSON(raw)
+	if err != nil {
+		t.Fatalf("parseDecisionsJSON failed: %v", err)
+	}
+	if len(got) != 1 || got[0].MatchedApplicationID != 7 {
+		t.Fatalf("unexpected parsed decisions: %+v", got)
+	}
+}

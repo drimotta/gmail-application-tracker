@@ -121,3 +121,123 @@ func TestRepairAndDeduplicate(t *testing.T) {
 		t.Fatalf("expected 0 self-company rows remaining, got %d", selfCount)
 	}
 }
+
+// TestRepairAndDeduplicate_CrossThreadSameCompany verifies that when an application
+// starts in a Draft / Sign-in Link state on one thread (e.g. "Northwind GmbH") and a
+// confirmation email arrives on a second Gmail thread ("Northwind", status "Applied"),
+// RepairAndDeduplicate merges them into a single "Applied" record with thread_count=2.
+func TestRepairAndDeduplicate_CrossThreadSameCompany(t *testing.T) {
+	conn, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:) failed: %v", err)
+	}
+	defer conn.Close()
+
+	_, err = conn.Exec(`
+		INSERT INTO applications (
+			company, role, current_status, first_contact_date, latest_update_date,
+			channel_or_ats, email_used, language, thread_count, message_count,
+			contact_or_sender, latest_subject, notes, gmail_link
+		) VALUES (
+			'Northwind GmbH', 'Software Engineer (incomplete JOIN sign-in)', 'Draft / Sign-in Link',
+			'2026-11-29', '2026-11-29', 'JOIN', 'jane@example.com', 'EN', 1, 1,
+			'noreply@join.com', 'Sign in and continue your application to Northwind GmbH',
+			'JOIN sign-in link sent to finalize application',
+			'https://mail.google.com/mail/?authuser=jane@example.com#all/thread-f:1111111111111111111'
+		),
+		(
+			'Northwind', 'Software Engineer', 'Applied',
+			'2026-12-11', '2026-12-11', 'JOIN', 'jane@example.com', 'EN', 1, 1,
+			'no-reply@msg.join.com', 'We received your application for a position at Northwind GmbH',
+			'Synced from Gmail',
+			'https://mail.google.com/mail/?authuser=jane@example.com#all/thread-f:2222222222222222222'
+		)`)
+	if err != nil {
+		t.Fatalf("insert fixtures: %v", err)
+	}
+
+	removed, err := RepairAndDeduplicate(conn, gmailutil.Identity{})
+	if err != nil {
+		t.Fatalf("RepairAndDeduplicate failed: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected 1 cross-thread duplicate merged, got %d", removed)
+	}
+
+	var company, role, status, firstDate, lastDate string
+	var threads int
+	err = conn.QueryRow(`
+		SELECT company, role, current_status, first_contact_date, latest_update_date, thread_count
+		FROM applications`).Scan(&company, &role, &status, &firstDate, &lastDate, &threads)
+	if err != nil {
+		t.Fatalf("query merged row: %v", err)
+	}
+	if company != "Northwind GmbH" || status != "Applied" || threads != 2 {
+		t.Fatalf("unexpected merged state: company=%q status=%q threads=%d", company, status, threads)
+	}
+	if role != "Software Engineer" {
+		t.Fatalf("expected cleaned role 'Software Engineer', got %q", role)
+	}
+	if firstDate != "2026-11-29" || lastDate != "2026-12-11" {
+		t.Fatalf("expected dates 2026-11-29..2026-12-11, got %s..%s", firstDate, lastDate)
+	}
+
+	// Both thread keys must now be registered in application_threads so future syncs skip both.
+	var trackedThreads int
+	_ = conn.QueryRow(`SELECT COUNT(*) FROM application_threads`).Scan(&trackedThreads)
+	if trackedThreads != 2 {
+		t.Fatalf("expected 2 tracked thread keys in application_threads, got %d", trackedThreads)
+	}
+}
+
+// TestRepairAndDeduplicate_PossessiveRejectedSameCompany verifies that when an application
+// is already "Rejected" on thread 2 ("Contoso") and its earlier confirmation thread 1 was
+// synced as "Contoso's" ("Applied"), RepairAndDeduplicate merges them into "Contoso",
+// preserves "Rejected", and registers both thread keys in application_threads.
+func TestRepairAndDeduplicate_PossessiveRejectedSameCompany(t *testing.T) {
+	conn, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:) failed: %v", err)
+	}
+	defer conn.Close()
+
+	_, err = conn.Exec(`
+		INSERT INTO applications (
+			company, role, current_status, first_contact_date, latest_update_date,
+			channel_or_ats, email_used, language, thread_count, message_count,
+			contact_or_sender, latest_subject, notes, gmail_link
+		) VALUES (
+			'Contoso', 'Platform Engineer - Core', 'Rejected',
+			'2026-12-11', '2026-12-11', 'Direct / Company ATS', 'jane@example.com', 'EN', 2, 2,
+			'hiring.team@contoso.example.com', 'Contoso | Your Application',
+			'Application not moving forward',
+			'https://mail.google.com/mail/?authuser=jane@example.com#all/thread-f:3333333333333333333'
+		),
+		(
+			'Contoso''s', '', 'Applied',
+			'2026-12-11', '2026-12-11', 'Direct / Company ATS', 'jane@example.com', 'EN', 1, 1,
+			'hiring.team@contoso.example.com', 'Contoso | We received your application!',
+			'Synced from Gmail',
+			'https://mail.google.com/mail/?authuser=jane@example.com#all/thread-f:3333333333333333300'
+		)`)
+	if err != nil {
+		t.Fatalf("insert fixtures: %v", err)
+	}
+
+	removed, err := RepairAndDeduplicate(conn, gmailutil.Identity{})
+	if err != nil {
+		t.Fatalf("RepairAndDeduplicate failed: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected 1 possessive duplicate merged, got %d", removed)
+	}
+
+	var company, status, notes string
+	err = conn.QueryRow(`SELECT company, current_status, notes FROM applications`).Scan(&company, &status, &notes)
+	if err != nil {
+		t.Fatalf("query merged row: %v", err)
+	}
+	if company != "Contoso" || status != "Rejected" || notes != "Application not moving forward" {
+		t.Fatalf("unexpected merged state: company=%q status=%q notes=%q", company, status, notes)
+	}
+}

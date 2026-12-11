@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"application-tracker/internal/db"
+	"application-tracker/internal/gmailutil"
 )
 
 //go:embed static/*
@@ -234,6 +235,7 @@ func (s *Server) handleDeleteApplication(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "application not found")
 		return
 	}
+	_, _ = s.db.Exec(`DELETE FROM application_threads WHERE application_id = ?`, id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -285,14 +287,13 @@ func (s *Server) handleMergeApplications(w http.ResponseWriter, r *http.Request)
 		}
 		keep.ThreadCount += other.ThreadCount
 		keep.MessageCount += other.MessageCount
+		keep.CurrentStatus = gmailutil.MergeStatus(keep.CurrentStatus, other.CurrentStatus)
+		keep.Role = gmailutil.CleanMergedRole(keep.Role, other.Role, keep.CurrentStatus)
 		if other.FirstContactDate != "" && (keep.FirstContactDate == "" || other.FirstContactDate < keep.FirstContactDate) {
 			keep.FirstContactDate = other.FirstContactDate
 		}
 		if other.LatestUpdateDate != "" && (keep.LatestUpdateDate == "" || other.LatestUpdateDate > keep.LatestUpdateDate) {
 			keep.LatestUpdateDate = other.LatestUpdateDate
-		}
-		if keep.Role == "" {
-			keep.Role = other.Role
 		}
 		if keep.ChannelOrATS == "" || keep.ChannelOrATS == "Gmail Sync" {
 			if other.ChannelOrATS != "" {
@@ -301,6 +302,13 @@ func (s *Server) handleMergeApplications(w http.ResponseWriter, r *http.Request)
 		}
 		if keep.GmailLink == "" {
 			keep.GmailLink = other.GmailLink
+		}
+		if otherKey := gmailutil.CanonicalThreadKey(other.GmailLink); strings.HasPrefix(otherKey, "thread-f:") {
+			_, _ = tx.Exec(`
+				INSERT INTO application_threads (thread_key, application_id, message_count, updated_at)
+				VALUES (?, ?, ?, datetime('now'))
+				ON CONFLICT(thread_key) DO UPDATE SET application_id = excluded.application_id, updated_at = datetime('now')
+			`, otherKey, keep.ID, other.MessageCount)
 		}
 		if other.Notes != "" && other.Notes != keep.Notes && other.Notes != "Imported from Gmail" && other.Notes != "Synced from Gmail" {
 			if keep.Notes != "" {
@@ -317,11 +325,11 @@ func (s *Server) handleMergeApplications(w http.ResponseWriter, r *http.Request)
 
 	if _, err := tx.Exec(`
 		UPDATE applications SET
-			role = ?, first_contact_date = ?, latest_update_date = ?,
+			role = ?, current_status = ?, first_contact_date = ?, latest_update_date = ?,
 			channel_or_ats = ?, thread_count = ?, message_count = ?,
 			notes = ?, gmail_link = ?, updated_at = datetime('now')
 		WHERE id = ?`,
-		keep.Role, keep.FirstContactDate, keep.LatestUpdateDate,
+		keep.Role, keep.CurrentStatus, keep.FirstContactDate, keep.LatestUpdateDate,
 		keep.ChannelOrATS, keep.ThreadCount, keep.MessageCount,
 		keep.Notes, keep.GmailLink, keep.ID,
 	); err != nil {

@@ -148,6 +148,15 @@ func migrate(conn *sql.DB) error {
 		token_json TEXT NOT NULL,
 		updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 	);
+
+	CREATE TABLE IF NOT EXISTS application_threads (
+		thread_key TEXT PRIMARY KEY,
+		application_id INTEGER NOT NULL,
+		message_count INTEGER NOT NULL DEFAULT 1,
+		updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_app_threads_app_id ON application_threads(application_id);
 	`
 	if _, err := conn.Exec(schema); err != nil {
 		return err
@@ -361,6 +370,45 @@ func LoadOAuthToken(conn *sql.DB, provider string) (string, error) {
 	return tokenJSON, err
 }
 
+// RecordApplicationThread associates a canonical Gmail thread key ("thread-f:<decimal>")
+// with an application ID so multi-thread applications remember every merged thread across syncs.
+func RecordApplicationThread(conn *sql.DB, threadKey string, appID int64, msgCount int) error {
+	key := gmailutil.CanonicalThreadKey(threadKey)
+	if !strings.HasPrefix(key, "thread-f:") || appID <= 0 {
+		return nil
+	}
+	if msgCount <= 0 {
+		msgCount = 1
+	}
+	_, err := conn.Exec(`
+		INSERT INTO application_threads (thread_key, application_id, message_count, updated_at)
+		VALUES (?, ?, ?, datetime('now'))
+		ON CONFLICT(thread_key) DO UPDATE SET
+			application_id = excluded.application_id,
+			message_count = MAX(application_threads.message_count, excluded.message_count),
+			updated_at = datetime('now')
+	`, key, appID, msgCount)
+	return err
+}
+
+// LoadThreadMap returns a map from canonical thread_key ("thread-f:<decimal>") to application_id.
+func LoadThreadMap(conn *sql.DB) (map[string]int64, error) {
+	out := make(map[string]int64)
+	rows, err := conn.Query(`SELECT thread_key, application_id FROM application_threads`)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		var id int64
+		if err := rows.Scan(&k, &id); err == nil && k != "" && id > 0 {
+			out[k] = id
+		}
+	}
+	return out, nil
+}
+
 // RepairAndDeduplicate reconciles duplicate application rows that share the same
 // canonical Gmail thread ID (e.g. hexadecimal API links vs decimal Web UI thread-f links)
 // and removes untouched self-authored sync artifacts matching the configured candidate Identity.
@@ -497,10 +545,176 @@ func RepairAndDeduplicate(conn *sql.DB, id gmailutil.Identity) (int, error) {
 		}
 	}
 
+	// Pass 3: Reconcile cross-thread duplicates for the same normalized company key
+	// when one record is in a Draft/Sign-in state or was auto-created by Gmail sync
+	// without a conflicting role.
+	byComp := make(map[string][]Application)
+	for _, a := range all {
+		if deletedIDs[a.ID] || id.IsSelf(a.Company) {
+			continue
+		}
+		if ck := gmailutil.NormalizeCompanyKey(a.Company); ck != "" && ck != "unknown" {
+			byComp[ck] = append(byComp[ck], a)
+		}
+	}
+
+	for _, group := range byComp {
+		if len(group) != 2 {
+			continue
+		}
+		a, b := group[0], group[1]
+		if !shouldAutoMergeSameCompany(a, b) {
+			continue
+		}
+		keep, other := pickBetterCompanyRecord(a, b)
+
+		mergedStatus := gmailutil.MergeStatus(keep.CurrentStatus, other.CurrentStatus)
+		mergedRole := gmailutil.CleanMergedRole(keep.Role, other.Role, mergedStatus)
+		firstDate := keep.FirstContactDate
+		if other.FirstContactDate != "" && (firstDate == "" || other.FirstContactDate < firstDate) {
+			firstDate = other.FirstContactDate
+		}
+		lastDate := keep.LatestUpdateDate
+		latestSubj := keep.LatestSubject
+		gmailLink := keep.GmailLink
+		// Only replace subject/link when the merged record is strictly newer or advances status
+		// (prevents an older confirmation thread from overwriting a newer rejection thread).
+		if other.LatestUpdateDate > lastDate || (other.LatestUpdateDate == lastDate && mergedStatus != keep.CurrentStatus) {
+			if other.LatestUpdateDate != "" {
+				lastDate = other.LatestUpdateDate
+			}
+			if other.LatestSubject != "" {
+				latestSubj = other.LatestSubject
+			}
+			if other.GmailLink != "" {
+				gmailLink = other.GmailLink
+			}
+		}
+		notes := keep.Notes
+		if strings.Contains(strings.ToLower(keep.CurrentStatus), "draft") && mergedStatus != keep.CurrentStatus {
+			if other.Notes != "" && other.Notes != "Synced from Gmail" && other.Notes != "Imported from Gmail" {
+				notes = other.Notes
+			} else {
+				notes = "Application confirmed"
+			}
+		} else if other.Notes != "" && other.Notes != "Synced from Gmail" && other.Notes != "Imported from Gmail" && other.Notes != notes {
+			if notes == "" || notes == "Awaiting response" || notes == "Synced from Gmail" {
+				notes = other.Notes
+			} else {
+				notes += "; " + other.Notes
+			}
+		}
+
+		// When merging a 1-thread sync artifact into an already multi-thread record (e.g. thread_count=2
+		// from seed data whose earlier thread wasn't linked yet), avoid inflating thread_count past the real count.
+		newThreads := keep.ThreadCount + other.ThreadCount
+		if keep.ThreadCount >= 2 && (other.Notes == "Synced from Gmail" || other.ChannelOrATS == "Gmail Sync") && other.LatestUpdateDate <= keep.LatestUpdateDate {
+			newThreads = keep.ThreadCount
+		}
+		newMsgs := keep.MessageCount + other.MessageCount
+		if keep.ThreadCount >= 2 && (other.Notes == "Synced from Gmail" || other.ChannelOrATS == "Gmail Sync") && other.LatestUpdateDate <= keep.LatestUpdateDate {
+			if keep.MessageCount >= other.MessageCount {
+				newMsgs = keep.MessageCount
+			}
+		}
+
+		if _, err := tx.Exec(`DELETE FROM applications WHERE id = ?`, other.ID); err != nil {
+			return removed, err
+		}
+		if _, err := tx.Exec(`
+			UPDATE applications SET
+				company = ?, role = ?, current_status = ?, first_contact_date = ?, latest_update_date = ?,
+				thread_count = ?, message_count = ?, latest_subject = ?, notes = ?,
+				gmail_link = ?, updated_at = datetime('now')
+			WHERE id = ?`,
+			keep.Company, mergedRole, mergedStatus, firstDate, lastDate,
+			newThreads, newMsgs,
+			latestSubj, notes, gmailLink, keep.ID,
+		); err != nil {
+			return removed, err
+		}
+		recordTxThread(tx, keep.GmailLink, keep.ID, keep.MessageCount)
+		recordTxThread(tx, other.GmailLink, keep.ID, other.MessageCount)
+		deletedIDs[other.ID] = true
+		removed++
+	}
+
+	// Ensure every surviving application's primary gmail_link is indexed in application_threads,
+	// and purge stale references to deleted application IDs.
+	_, _ = tx.Exec(`DELETE FROM application_threads WHERE application_id NOT IN (SELECT id FROM applications)`)
+	for _, a := range all {
+		if !deletedIDs[a.ID] {
+			recordTxThread(tx, a.GmailLink, a.ID, a.MessageCount)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return removed, err
 	}
 	return removed, nil
+}
+
+func recordTxThread(tx *sql.Tx, linkOrKey string, appID int64, msgCount int) {
+	key := gmailutil.CanonicalThreadKey(linkOrKey)
+	if !strings.HasPrefix(key, "thread-f:") || appID <= 0 {
+		return
+	}
+	if msgCount <= 0 {
+		msgCount = 1
+	}
+	_, _ = tx.Exec(`
+		INSERT INTO application_threads (thread_key, application_id, message_count, updated_at)
+		VALUES (?, ?, ?, datetime('now'))
+		ON CONFLICT(thread_key) DO UPDATE SET
+			application_id = excluded.application_id,
+			message_count = MAX(application_threads.message_count, excluded.message_count),
+			updated_at = datetime('now')
+	`, key, appID, msgCount)
+}
+
+func pickBetterCompanyRecord(a, b Application) (Application, Application) {
+	hasPossessive := func(s string) bool {
+		sl := strings.ToLower(strings.TrimSpace(s))
+		return strings.HasSuffix(sl, "'s") || strings.HasSuffix(sl, "’s")
+	}
+	isSync := func(x Application) bool {
+		return x.ChannelOrATS == "Gmail Sync" || x.Notes == "Synced from Gmail" || x.Notes == "Imported from Gmail"
+	}
+	if hasPossessive(a.Company) != hasPossessive(b.Company) {
+		if hasPossessive(a.Company) {
+			return b, a
+		}
+		return a, b
+	}
+	if isSync(a) != isSync(b) {
+		if isSync(a) {
+			return b, a
+		}
+		return a, b
+	}
+	if len(b.Company) > len(a.Company) {
+		return b, a
+	}
+	return a, b
+}
+
+func shouldAutoMergeSameCompany(a, b Application) bool {
+	isDraft := func(s string) bool {
+		sl := strings.ToLower(s)
+		return strings.Contains(sl, "draft") || strings.Contains(sl, "sign-in")
+	}
+	isSyncCreated := func(x Application) bool {
+		return x.ChannelOrATS == "Gmail Sync" || x.Notes == "Synced from Gmail" || x.Notes == "Imported from Gmail"
+	}
+	if isDraft(a.CurrentStatus) || isDraft(b.CurrentStatus) {
+		return true
+	}
+	if isSyncCreated(a) || isSyncCreated(b) {
+		ra := strings.ToLower(gmailutil.CleanMergedRole(a.Role, "", "Applied"))
+		rb := strings.ToLower(gmailutil.CleanMergedRole(b.Role, "", "Applied"))
+		return ra == "" || rb == "" || ra == rb
+	}
+	return false
 }
 
 func isBetterCanonical(cand, curr Application, id gmailutil.Identity) bool {

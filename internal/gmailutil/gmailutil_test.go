@@ -151,3 +151,61 @@ func TestParseThreadMetadata_ATSSubjects(t *testing.T) {
 		})
 	}
 }
+
+// TestNormalizeCompanyKey verifies that legal suffixes (GmbH, Inc, B.V.),
+// recruiting team suffixes, and "(via ...)" agency annotations normalize to
+// the same canonical company key for cross-thread matching.
+func TestNormalizeCompanyKey(t *testing.T) {
+	pairs := [][2]string{
+		{"Northwind GmbH", "northwind"},
+		{"Northwind", "northwind"},
+		{"Northwind GmbH Recruiting Team", "northwind"},
+		{"Contoso's Talent Team", "contoso"},
+		{"Contoso’s Hiring Team", "contoso"},
+		{"Contoso's", "contoso"},
+		{"Contoso.com B.V.", "contoso"},
+		{"Globex Health (via TalentHub)", "globex health"},
+		{"saas.group", "saas.group"},
+	}
+	for _, p := range pairs {
+		if got := NormalizeCompanyKey(p[0]); got != p[1] {
+			t.Fatalf("NormalizeCompanyKey(%q) = %q, want %q", p[0], got, p[1])
+		}
+	}
+
+	// Also verify ParseThreadMetadata strips possessive "'s Talent Team" from sender display names.
+	parsed := ParseThreadMetadata([]MessageMeta{{
+		From:    `"Contoso's Talent Team" <hiring.team@contoso.example.com>`,
+		To:      `jane@example.com`,
+		Subject: `Contoso | We received your application!`,
+	}}, testIdentity())
+	if parsed.Company != "Contoso" {
+		t.Fatalf("expected clean company 'Contoso', got %q", parsed.Company)
+	}
+}
+
+// TestMergeStatus verifies that follow-up threads advance application lifecycle states
+// properly, including advancing pre-submission Draft/Sign-in states to Applied while
+// never downgrading a Rejected application back to Applied when an older confirmation thread syncs.
+func TestMergeStatus(t *testing.T) {
+	cases := []struct {
+		oldStatus string
+		newStatus string
+		want      string
+	}{
+		{"Draft / Sign-in Link", "Applied", "Applied"},
+		{"Applied", "Applied", "Applied"},
+		{"Applied", "Applied / Replied", "Applied / Replied"},
+		{"Applied / Replied", "Applied", "Applied / Replied"},
+		{"Applied", "Interviewing", "Interviewing"},
+		{"Interviewing", "Applied", "Interviewing"},
+		{"Interviewing", "Rejected", "Rejected"},
+		{"Rejected", "Applied", "Rejected"},
+		{"Interviewed - Rejected", "Applied", "Interviewed - Rejected"},
+	}
+	for _, tc := range cases {
+		if got := MergeStatus(tc.oldStatus, tc.newStatus); got != tc.want {
+			t.Fatalf("MergeStatus(%q, %q) = %q, want %q", tc.oldStatus, tc.newStatus, got, tc.want)
+		}
+	}
+}

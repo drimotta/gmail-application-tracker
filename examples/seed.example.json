@@ -1,0 +1,58 @@
+{
+  "applications": [
+    {
+      "company": "Acme Cloud",
+      "role": "Senior Backend Engineer",
+      "current_status": "Interviewing",
+      "first_contact_date": "2026-11-28",
+      "latest_update_date": "2026-12-05",
+      "days_since_update": 0,
+      "channel_or_ats": "Ashby",
+      "email_used": "jane@example.com",
+      "language": "EN",
+      "is_labeled": "Yes",
+      "thread_count": 2,
+      "message_count": 4,
+      "contact_or_sender": "recruiting@acme.example.com",
+      "latest_subject": "Next steps: Technical interview with Acme Cloud",
+      "notes": "Scheduled system design round",
+      "gmail_link": ""
+    },
+    {
+      "company": "Northwind Systems",
+      "role": "Staff Platform Engineer",
+      "current_status": "Applied",
+      "first_contact_date": "2026-12-03",
+      "latest_update_date": "2026-12-03",
+      "days_since_update": 2,
+      "channel_or_ats": "Greenhouse",
+      "email_used": "jane@example.com",
+      "language": "EN",
+      "is_labeled": "Yes",
+      "thread_count": 1,
+      "message_count": 1,
+      "contact_or_sender": "no-reply@us.greenhouse-mail.io",
+      "latest_subject": "Thank you for applying to Northwind Systems",
+      "notes": "Awaiting response",
+      "gmail_link": ""
+    }
+  ],
+  "history_events": [
+    {
+      "period_number": 1,
+      "active_job_hunt_period": "Spring 2024",
+      "career_transition": "Contoso -> Globex Labs",
+      "exit_context": "Team reorganization",
+      "date": "2024-04-12",
+      "year_month": "2024-04",
+      "direction": "Incoming",
+      "company_or_sender": "Globex Labs",
+      "sender_email": "talent@globex.example.com",
+      "subject": "Globex Labs — Offer & Onboarding Details",
+      "email_category": "Offer",
+      "message_count": 6,
+      "gmail_label": "Job Hunt 2024",
+      "gmail_link": ""
+    }
+  ]
+}

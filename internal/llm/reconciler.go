@@ -82,9 +82,14 @@ func ConfigFromEnv() (Config, bool) {
 		}
 	}
 
+	baseURL := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
+	if baseURL != "" && !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+		baseURL = ""
+	}
+
 	cfg := Config{
 		Provider:        strings.ToLower(strings.TrimSpace(os.Getenv("LLM_PROVIDER"))),
-		BaseURL:         strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
+		BaseURL:         baseURL,
 		APIKey:          strings.TrimSpace(os.Getenv("LLM_API_KEY")),
 		Model:           strings.TrimSpace(os.Getenv("LLM_MODEL")),
 		CandidateName:   strings.TrimSpace(os.Getenv("USER_NAME")),

@@ -1,0 +1,19 @@
+# Compiled binaries
+application-tracker
+*.exe
+*.out
+
+# Local runtime state & databases
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sock
+
+# Private environment & seed files
+.env
+seed.json
+*.seed.json
+
+# OS / editor artifacts
+.DS_Store

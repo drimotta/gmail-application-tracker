@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Job Application Tracker</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen">
+  <div id="app" class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+    <!-- Header -->
+    <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-6 border-b border-slate-200">
+      <div>
+        <h1 class="text-2xl font-bold tracking-tight text-slate-900">Job Application Tracker</h1>
+        <p class="text-sm text-slate-500 mt-1">
+          {{ stats.total_applications }} active applications<span v-if="stats.total_history > 0"> · {{ stats.total_history }} historical events</span>
+        </p>
+      </div>
+      <div class="flex items-center gap-2">
+        <a
+          v-if="gmail.configured && !gmail.connected"
+          href="/auth/google"
+          class="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+          Connect Gmail
+        </a>
+        <button
+          v-if="gmail.connected"
+          @click="syncGmail"
+          :disabled="syncing"
+          :title="gmail.llm_configured ? ('Post-sync LLM: ' + gmail.llm_provider) : 'Deterministic sync (set LLM_API_KEY or LLM_BASE_URL for cross-thread AI matching)'"
+          class="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+          {{ syncing ? 'Syncing...' : (gmail.llm_configured ? 'Sync Gmail + AI' : 'Sync Gmail') }}
+        </button>
+        <button
+          @click="tab = 'active'"
+          :class="tab === 'active' ? 'bg-slate-900 text-white' : 'bg-white text-slate-700 border border-slate-300 hover:bg-slate-100'"
+          class="px-4 py-2 rounded-lg text-sm font-medium transition">
+          Active Hunt
+        </button>
+        <button
+          @click="switchToHistory()"
+          :class="tab === 'history' ? 'bg-slate-900 text-white' : 'bg-white text-slate-700 border border-slate-300 hover:bg-slate-100'"
+          class="px-4 py-2 rounded-lg text-sm font-medium transition">
+          History
+        </button>
+      </div>
+    </header>
+
+    <!-- ACTIVE HUNT TAB -->
+    <section v-if="tab === 'active'" class="mt-6 space-y-6">
+      <!-- Status Summary Pills -->
+      <div class="flex flex-wrap gap-2">
+        <button
+          @click="filters.status = ''; loadApplications()"
+          :class="filters.status === '' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'"
+          class="px-3 py-1.5 rounded-full text-xs font-medium shadow-sm transition">
+          All ({{ stats.total_applications }})
+        </button>
+        <button
+          v-for="s in stats.by_status"
+          :key="s.label"
+          @click="filters.status = (filters.status === s.label ? '' : s.label); loadApplications()"
+          :class="filters.status === s.label ? 'bg-indigo-600 text-white' : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'"
+          class="px-3 py-1.5 rounded-full text-xs font-medium shadow-sm transition">
+          {{ s.label }} ({{ s.count }})
+        </button>
+      </div>
+
+      <!-- Toolbar -->
+      <div class="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+        <div class="flex flex-1 gap-3">
+          <input
+            v-model="filters.q"
+            @input="debouncedLoadApplications"
+            type="text"
+            placeholder="Search company, role, ATS, notes..."
+            class="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          <select
+            v-model="filters.language"
+            @change="loadApplications"
+            class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500">
+            <option value="">All Languages</option>
+            <option v-for="l in stats.by_language" :key="l.label" :value="l.label">{{ l.label }} ({{ l.count }})</option>
+          </select>
+        </div>
+        <button
+          v-if="selectedIds.length >= 2"
+          @click="mergeSelected"
+          class="bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded-lg text-sm font-medium shadow-sm transition">
+          Merge Selected ({{ selectedIds.length }})
+        </button>
+        <button
+          @click="openNewModal"
+          class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-sm font-medium shadow-sm transition">
+          + New Application
+        </button>
+      </div>
+
+      <!-- Applications Table -->
+      <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="min-w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">
+              <tr>
+                <th class="px-3 py-3 w-8"></th>
+                <th class="px-4 py-3">Company &amp; Role</th>
+                <th class="px-4 py-3">Status</th>
+                <th class="px-4 py-3">Channel / ATS</th>
+                <th class="px-4 py-3">Lang</th>
+                <th class="px-4 py-3">Updated</th>
+                <th class="px-4 py-3">Notes</th>
+                <th class="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-for="app in applications" :key="app.id" class="hover:bg-slate-50 transition">
+                <td class="px-3 py-3">
+                  <input type="checkbox" :value="app.id" v-model="selectedIds" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500" />
+                </td>
+                <td class="px-4 py-3">
+                  <div class="font-semibold text-slate-900">{{ app.company }}</div>
+                  <div class="text-slate-500 text-xs">{{ app.role || '—' }}</div>
+                </td>
+                <td class="px-4 py-3 whitespace-nowrap">
+                  <span :class="statusBadgeClass(app.current_status)" class="px-2.5 py-0.5 rounded-full text-xs font-medium">
+                    {{ app.current_status }}
+                  </span>
+                </td>
+                <td class="px-4 py-3 text-slate-600 text-xs">{{ app.channel_or_ats || '—' }}</td>
+                <td class="px-4 py-3 text-slate-600 text-xs">{{ app.language }}</td>
+                <td class="px-4 py-3 whitespace-nowrap text-slate-600 text-xs">
+                  <div>{{ app.latest_update_date }}</div>
+                  <div class="text-slate-400">First: {{ app.first_contact_date }}</div>
+                </td>
+                <td class="px-4 py-3 text-slate-600 text-xs max-w-xs truncate" :title="app.notes">
+                  {{ app.notes || '—' }}
+                </td>
+                <td class="px-4 py-3 whitespace-nowrap text-right space-x-2">
+                  <a v-if="app.gmail_link" :href="app.gmail_link" target="_blank" rel="noopener"
+                    class="text-indigo-600 hover:text-indigo-800 text-xs font-medium">Gmail</a>
+                  <button @click="openEditModal(app)" class="text-slate-600 hover:text-slate-900 text-xs font-medium">Edit</button>
+                  <button @click="deleteApplication(app)" class="text-rose-600 hover:text-rose-800 text-xs font-medium">Delete</button>
+                </td>
+              </tr>
+              <tr v-if="applications.length === 0">
+                <td colspan="8" class="px-4 py-8 text-center text-slate-400">No applications match your filters.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- HISTORY TAB -->
+    <section v-if="tab === 'history'" class="mt-6 space-y-6">
+      <!-- Periods -->
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div
+          v-for="p in periods"
+          :key="p.period_number"
+          @click="historyFilters.period = (historyFilters.period === String(p.period_number) ? '' : String(p.period_number)); loadHistory()"
+          :class="historyFilters.period === String(p.period_number) ? 'ring-2 ring-indigo-600 border-indigo-600' : 'border-slate-200 hover:border-slate-300'"
+          class="bg-white rounded-xl border p-4 shadow-sm cursor-pointer transition">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold uppercase tracking-wider text-indigo-600">Period {{ p.period_number }}</span>
+            <span class="text-xs text-slate-500">{{ p.event_count }} events</span>
+          </div>
+          <h3 class="font-semibold text-slate-900 mt-1 text-sm">{{ p.active_job_hunt_period }}</h3>
+          <p class="text-xs text-slate-500 mt-1">{{ p.career_transition }}</p>
+          <p class="text-xs text-slate-400 mt-2">{{ p.first_date }} → {{ p.last_date }}</p>
+        </div>
+      </div>
+
+      <!-- History Search -->
+      <div class="flex gap-3">
+        <input
+          v-model="historyFilters.q"
+          @input="debouncedLoadHistory"
+          type="text"
+          placeholder="Search historical company, sender, or subject..."
+          class="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+        <button
+          v-if="historyFilters.period || historyFilters.q"
+          @click="historyFilters.period = ''; historyFilters.q = ''; loadHistory()"
+          class="px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm text-slate-600 hover:bg-slate-100">
+          Clear
+        </button>
+      </div>
+
+      <!-- History Table -->
+      <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="min-w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50 text-left text-xs font-semibold text-slate-500 uppercase tracking-wider">
+              <tr>
+                <th class="px-4 py-3">Date</th>
+                <th class="px-4 py-3">Period</th>
+                <th class="px-4 py-3">Company / Sender</th>
+                <th class="px-4 py-3">Category</th>
+                <th class="px-4 py-3">Subject</th>
+                <th class="px-4 py-3 text-right">Link</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-for="ev in historyEvents" :key="ev.id" class="hover:bg-slate-50">
+                <td class="px-4 py-3 whitespace-nowrap text-xs text-slate-600">{{ ev.date }}</td>
+                <td class="px-4 py-3 whitespace-nowrap text-xs text-slate-500">#{{ ev.period_number }}</td>
+                <td class="px-4 py-3 text-xs">
+                  <div class="font-medium text-slate-900">{{ ev.company_or_sender }}</div>
+                  <div class="text-slate-400">
+                    <span v-if="isSelfEmail(ev.sender_email) || (ev.direction && ev.direction.toLowerCase().includes('sent'))" class="text-indigo-500">
+                      Sent ({{ ev.sender_email }})
+                    </span>
+                    <span v-else>{{ ev.sender_email }}</span>
+                  </div>
+                </td>
+                <td class="px-4 py-3 whitespace-nowrap text-xs text-slate-600">{{ ev.email_category }}</td>
+                <td class="px-4 py-3 text-xs text-slate-700 max-w-md truncate" :title="ev.subject">{{ ev.subject }}</td>
+                <td class="px-4 py-3 whitespace-nowrap text-right text-xs">
+                  <a v-if="ev.gmail_link" :href="ev.gmail_link" target="_blank" rel="noopener"
+                    class="text-indigo-600 hover:text-indigo-800 font-medium">Gmail</a>
+                </td>
+              </tr>
+              <tr v-if="historyEvents.length === 0">
+                <td colspan="6" class="px-4 py-8 text-center text-slate-400">No historical events found.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- CREATE / EDIT MODAL -->
+    <div v-if="modalOpen" class="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
+      <div class="bg-white rounded-xl shadow-xl max-w-lg w-full p-6 space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-lg font-semibold text-slate-900">{{ editingId ? 'Edit Application' : 'New Application' }}</h2>
+          <button @click="modalOpen = false" class="text-slate-400 hover:text-slate-600 text-xl">&times;</button>
+        </div>
+        <form @submit.prevent="saveApplication" class="space-y-3 text-sm">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">Company *</label>
+              <input v-model="form.company" required class="w-full rounded-lg border border-slate-300 px-3 py-2" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">Role</label>
+              <input v-model="form.role" class="w-full rounded-lg border border-slate-300 px-3 py-2" />
+            </div>
+          </div>
+          <div class="grid grid-cols-3 gap-3">
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">Status</label>
+              <select v-model="form.current_status" class="w-full rounded-lg border border-slate-300 px-3 py-2">
+                <option>Applied</option>
+                <option>Applied / Replied</option>
+                <option>Recruiter Outreach</option>
+                <option>Interviewing</option>
+                <option>Assessment</option>
+                <option>Offer</option>
+                <option>Rejected</option>
+                <option>Withdrawn</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">Channel / ATS</label>
+              <input v-model="form.channel_or_ats" placeholder="Ashby, LinkedIn..." class="w-full rounded-lg border border-slate-300 px-3 py-2" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">Language</label>
+              <select v-model="form.language" class="w-full rounded-lg border border-slate-300 px-3 py-2">
+                <option>EN</option>
+                <option>DE</option>
+                <option>PT</option>
+                <option>ES</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">First Contact (YYYY-MM-DD)</label>
+              <input v-model="form.first_contact_date" type="date" class="w-full rounded-lg border border-slate-300 px-3 py-2" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-700 mb-1">Latest Update (YYYY-MM-DD)</label>
+              <input v-model="form.latest_update_date" type="date" class="w-full rounded-lg border border-slate-300 px-3 py-2" />
+            </div>
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Gmail Link</label>
+            <input v-model="form.gmail_link" type="url" placeholder="https://mail.google.com/..." class="w-full rounded-lg border border-slate-300 px-3 py-2" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-700 mb-1">Notes</label>
+            <textarea v-model="form.notes" rows="3" class="w-full rounded-lg border border-slate-300 px-3 py-2"></textarea>
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" @click="modalOpen = false" class="px-4 py-2 rounded-lg border border-slate-300 text-slate-700">Cancel</button>
+            <button type="submit" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-medium hover:bg-indigo-700">Save</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const { createApp } = Vue;
+
+    createApp({
+      data() {
+        return {
+          tab: 'active',
+          applications: [],
+          historyEvents: [],
+          periods: [],
+          stats: { total_applications: 0, total_history: 0, by_status: [], by_channel: [], by_language: [] },
+          filters: { q: '', status: '', language: '' },
+          historyFilters: { q: '', period: '' },
+          modalOpen: false,
+          editingId: null,
+          form: {},
+          debounceTimer: null,
+          gmail: { configured: false, connected: false, llm_configured: false, llm_provider: '', self_emails: [] },
+          syncing: false,
+          selectedIds: []
+        };
+      },
+      mounted() {
+        this.loadStats();
+        this.loadApplications();
+        this.loadGmailStatus();
+      },
+      methods: {
+        async loadGmailStatus() {
+          const res = await fetch('/api/gmail/status');
+          if (res.ok) this.gmail = await res.json();
+        },
+        async syncGmail() {
+          this.syncing = true;
+          try {
+            const res = await fetch('/api/gmail/sync', { method: 'POST' });
+            if (res.ok) {
+              const data = await res.json();
+              alert(`Gmail sync complete: checked ${data.checked} threads, added ${data.added} new, updated ${data.updated || 0}, merged/deduped ${data.merged || 0}.`);
+              await Promise.all([this.loadApplications(), this.loadStats()]);
+            } else {
+              alert('Gmail sync failed.');
+            }
+          } finally {
+            this.syncing = false;
+          }
+        },
+        async loadStats() {
+          const res = await fetch('/api/stats');
+          if (res.ok) this.stats = await res.json();
+        },
+        async loadApplications() {
+          const params = new URLSearchParams();
+          if (this.filters.q) params.set('q', this.filters.q);
+          if (this.filters.status) params.set('status', this.filters.status);
+          if (this.filters.language) params.set('language', this.filters.language);
+          const res = await fetch('/api/applications?' + params.toString());
+          if (res.ok) this.applications = await res.json();
+        },
+        debouncedLoadApplications() {
+          clearTimeout(this.debounceTimer);
+          this.debounceTimer = setTimeout(() => this.loadApplications(), 250);
+        },
+        switchToHistory() {
+          this.tab = 'history';
+          if (this.periods.length === 0) this.loadPeriods();
+          if (this.historyEvents.length === 0) this.loadHistory();
+        },
+        async loadPeriods() {
+          const res = await fetch('/api/history/periods');
+          if (res.ok) this.periods = await res.json();
+        },
+        async loadHistory() {
+          const params = new URLSearchParams();
+          if (this.historyFilters.q) params.set('q', this.historyFilters.q);
+          if (this.historyFilters.period) params.set('period', this.historyFilters.period);
+          const res = await fetch('/api/history?' + params.toString());
+          if (res.ok) this.historyEvents = await res.json();
+        },
+        debouncedLoadHistory() {
+          clearTimeout(this.debounceTimer);
+          this.debounceTimer = setTimeout(() => this.loadHistory(), 250);
+        },
+        openNewModal() {
+          const today = new Date().toISOString().slice(0, 10);
+          this.editingId = null;
+          this.form = {
+            company: '', role: '', current_status: 'Applied',
+            channel_or_ats: '', language: 'EN',
+            first_contact_date: today, latest_update_date: today,
+            gmail_link: '', notes: ''
+          };
+          this.modalOpen = true;
+        },
+        openEditModal(app) {
+          this.editingId = app.id;
+          this.form = { ...app };
+          this.modalOpen = true;
+        },
+        async saveApplication() {
+          const url = this.editingId ? `/api/applications/${this.editingId}` : '/api/applications';
+          const method = this.editingId ? 'PUT' : 'POST';
+          const res = await fetch(url, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(this.form)
+          });
+          if (res.ok) {
+            this.modalOpen = false;
+            await Promise.all([this.loadApplications(), this.loadStats()]);
+          }
+        },
+        async deleteApplication(app) {
+          if (!confirm(`Delete application for ${app.company}?`)) return;
+          const res = await fetch(`/api/applications/${app.id}`, { method: 'DELETE' });
+          if (res.ok) {
+            await Promise.all([this.loadApplications(), this.loadStats()]);
+          }
+        },
+        async mergeSelected() {
+          if (this.selectedIds.length < 2) return;
+          const keepId = this.selectedIds[0];
+          const mergeIds = this.selectedIds.slice(1);
+          const keepApp = this.applications.find(a => a.id === keepId);
+          if (!confirm(`Merge ${this.selectedIds.length} entries into "${keepApp ? keepApp.company : keepId}"?`)) return;
+          const res = await fetch('/api/applications/merge', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ keep_id: keepId, merge_ids: mergeIds })
+          });
+          if (res.ok) {
+            this.selectedIds = [];
+            await Promise.all([this.loadApplications(), this.loadStats()]);
+          }
+        },
+        statusBadgeClass(status) {
+          const s = (status || '').toLowerCase();
+          if (s.includes('reject')) return 'bg-rose-100 text-rose-700';
+          if (s.includes('offer') || s.includes('accept')) return 'bg-emerald-100 text-emerald-700';
+          if (s.includes('interview') || s.includes('replied') || s.includes('assessment')) return 'bg-amber-100 text-amber-800';
+          return 'bg-sky-100 text-sky-700';
+        },
+        isSelfEmail(email) {
+          const e = (email || '').toLowerCase().trim();
+          if (!e || !Array.isArray(this.gmail.self_emails)) return false;
+          return this.gmail.self_emails.some(se => e.includes(String(se).toLowerCase()));
+        }
+      }
+    }).mount('#app');
+  </script>
+</body>
+</html>
